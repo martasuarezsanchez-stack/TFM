@@ -1,0 +1,433 @@
+---
+title: "TFM – Predicción de infarto cerebral"
+author: "MARTA SUAREZ"
+date: "2025-12-08"
+output: html_document
+---
+
+#Paquetes
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(janitor)
+  library(tidymodels)   
+  library(themis)       
+  library(ranger)       
+  library(pROC)
+})
+
+tidymodels_prefer()
+set.seed(42)
+options(yardstick.event_first = "second")
+
+
+df <- read_csv("stroke.csv") %>% clean_names()  
+
+coerce_types <- function(d){
+  d %>%
+    mutate(
+      stroke = factor(as.character(stroke), levels = c("0","1","no","si"), labels = c("no","si")),
+      gender = factor(gender),
+      ever_married = factor(ever_married),
+      work_type = factor(work_type),
+      residence_type = factor(residence_type),
+      smoking_status = factor(smoking_status),
+      age = suppressWarnings(as.numeric(age)),
+      avg_glucose_level = suppressWarnings(as.numeric(avg_glucose_level)),
+      bmi = suppressWarnings(as.numeric(bmi))
+    )
+}
+df <- coerce_types(df)
+
+split  <- initial_split(df, strata = stroke, prop = 0.8)
+train  <- training(split)
+test   <- testing(split)
+folds <- vfold_cv(train, v = 5, strata = stroke)
+
+rec <- recipe(stroke ~ ., data = train) %>%
+  step_impute_mean(all_numeric_predictors()) %>%   
+  step_impute_mode(all_nominal_predictors()) %>%
+  step_zv(all_predictors()) %>%
+  step_lincomb(all_predictors()) %>%
+  step_other(all_nominal_predictors(), threshold = 0.02) %>%
+  step_novel(all_nominal_predictors()) %>%
+  step_dummy(all_nominal_predictors(), one_hot = TRUE) %>%
+  step_normalize(all_numeric_predictors()) %>%
+  step_adasyn(stroke, over_ratio = 1)
+prep(rec, training = train)                      
+
+#Logística penalizada (glmnet)
+mod_glm <- logistic_reg(penalty = tune(), mixture = 0) %>%   
+  set_engine("glmnet") %>%
+  set_mode("classification") 
+wf_glm <- workflow() %>% add_recipe(rec) %>% add_model(mod_glm)
+
+#Random Forest (ranger)
+p <- ncol(model.matrix(~ . - 1, bake(prep(rec), new_data = NULL)))
+mod_rf <- rand_forest(mtry = tune(), min_n = tune(), trees = 1000) %>%
+  set_engine("ranger", importance = "impurity") %>%
+  set_mode("classification")
+rf_wf  <- workflow() %>% add_model(rf_spec)  %>% add_recipe(rec)
+
+#Logística
+grid_glm <- tibble(penalty = 10^seq(-4, 1, length.out = 30))
+tune_glm <- tune_grid(
+  wf_glm,
+  resamples = folds,
+  grid = grid_glm,
+  metrics = metric_set(roc_auc, accuracy, sens, spec, f_meas),
+  control = control_grid(save_pred = TRUE, verbose = TRUE)
+)
+best_glm <- select_best(tune_glm, metric = "roc_auc")
+final_glm <- finalize_workflow(wf_glm, best_glm)
+fit_glm <- fit(final_glm, data = train)
+
+#Random Forest
+grid_rf <- grid_max_entropy(
+  mtry(range = c(5, min(100, ncol(model.matrix(~ . - 1, train))))),
+  min_n(range = c(2, 20)),
+  size = 15
+)
+tune_rf <- tune_grid(
+  wf_rf,
+  resamples = folds,
+  grid = grid_rf,
+  control = control_grid(save_pred = TRUE),
+  metrics = metric_set(roc_auc, accuracy, sens, spec, f_meas)
+)
+best_rf <- select_best(tune_rf, metric = "roc_auc")
+final_wf_rf <- finalize_workflow(wf_rf, best_rf)
+final_rf_fit <- fit(final_wf_rf, data = train)
+
+
+#Función de evaluación
+
+eval_on_test <- function(fit, test_data) {
+  probs   <- predict(fit, test_data, type = "prob")
+  classes <- predict(fit, test_data, type = "class") %>%
+    rename(.pred_class = .pred_class) %>%
+    mutate(.pred_class = as.character(.pred_class),
+           .pred_class = recode(.pred_class, "0"="no","1"="si","No"="no","Yes"="si","NO"="no","YES"="si"),
+           .pred_class = factor(.pred_class, levels = c("no","si")))
+  truth <- test_data %>%
+    select(stroke) %>%
+    mutate(stroke = factor(as.character(stroke), levels = c("no","si")))
+  pr <- bind_cols(probs, classes, truth)
+
+  prob_col <- if(".pred_si" %in% names(pr)) ".pred_si" else grep("^\\.pred_", names(pr), value = TRUE)[1]
+
+  list(
+    metrics   = bind_rows(
+      roc_auc(pr, truth = stroke, !!sym(prob_col), event_level = "second"),
+      accuracy(pr, truth = stroke, estimate = .pred_class),
+      sens(pr, truth = stroke, estimate = .pred_class, event_level = "second"),
+      spec(pr, truth = stroke, estimate = .pred_class),
+      f_meas(pr, truth = stroke, estimate = .pred_class, event_level = "second")
+    ),
+    conf_mat  = conf_mat(pr, truth = stroke, estimate = .pred_class),
+    roc_curve = roc_curve(pr, truth = stroke, !!sym(prob_col), event_level = "second")
+  )
+}
+
+#Resultados finales
+res_glm <- eval_on_test(fit_glm, test)
+res_rf  <- eval_on_test(fit_rf,  test)
+
+#Métricas comparativas
+tab_metrics <- bind_rows(
+  res_glm$metrics %>% mutate(Modelo = "Logística penalizada"),
+  res_rf$metrics  %>% mutate(Modelo = "Random Forest")
+) %>%
+  select(Modelo, .metric, .estimate) %>%
+  pivot_wider(names_from = .metric, values_from = .estimate)
+print(tab_metrics)
+
+#Matrices de confusión
+res_glm$conf_mat
+res_rf$conf_mat
+
+#Curvas ROC
+autoplot(res_glm$roc_curve) + ggtitle("ROC - Logística (glmnet)")
+autoplot(res_rf$roc_curve)  + ggtitle("ROC - Random Forest")
+
+#Importancia de variables (RF)
+fit_rf %>%
+  extract_fit_parsnip() %>%
+  vip::vi() %>%
+  arrange(desc(Importance)) %>%
+  head(20)
+
+
+#BLOQUE 6-EDA
+#Paquetes específicos EDA
+pkgs <- c("tidyverse","flextable")
+for(p in pkgs) if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+library(tidyverse)
+library(flextable)
+
+
+df <- df %>%
+  mutate(
+    stroke            = factor(as.character(stroke), levels = c("no","si")),
+    gender            = factor(gender),
+    ever_married      = factor(ever_married),
+    work_type         = factor(work_type),
+    residence_type    = factor(residence_type),
+    smoking_status    = factor(smoking_status),
+    age               = suppressWarnings(as.numeric(age)),
+    avg_glucose_level = suppressWarnings(as.numeric(avg_glucose_level)),
+    bmi               = suppressWarnings(as.numeric(bmi))
+  )
+
+
+fmt_p <- function(p){
+  out <- ifelse(is.na(p), NA_character_,
+         ifelse(p < .001, "< .001", sprintf("%.3f", p)))
+  gsub("^0\\.", ".", out)
+}
+apa_flextable <- function(dat){
+  ft <- flextable(dat)
+  ft <- align(ft, align = "center", part = "all")
+  ft <- border_remove(ft)
+  big <- fp_border()
+  ft <- hline_top(ft, border = big, part = "header")
+  ft <- hline(ft, i = 1, border = big, part = "header")
+  ft <- hline_bottom(ft, border = big, part = "body")
+  autofit(ft)
+}
+
+#Descriptivas numéricas 
+desc_num <- df %>%
+  select(age, avg_glucose_level, bmi) %>%
+  summarise(across(everything(),
+                   list(Media = ~mean(., na.rm = TRUE),
+                        DE    = ~sd(., na.rm = TRUE),
+                        Mín   = ~min(., na.rm = TRUE),
+                        Máx   = ~max(., na.rm = TRUE)))) %>%
+  pivot_longer(everything(),
+               names_to = c("Variable", ".value"),
+               names_pattern = "(.*)_(.*)") %>%
+  mutate(
+    Variable = recode(Variable,
+      age = "Edad", avg_glucose_level = "Glucosa media", bmi = "IMC"
+    ),
+    across(where(is.numeric), ~round(.x, 2))
+  )
+
+apa_flextable(desc_num)
+
+#Categóricas
+cat_perc <- function(var_sym){
+  df %>% count({{var_sym}}) %>%
+    mutate(`%` = round(100 * n / sum(n), 2)) %>%
+    rename(Categoría = {{var_sym}}, Frecuencia = n)
+}
+cat_all <- bind_rows(
+  cat_perc(gender)          %>% mutate(Variable = "Género"),
+  cat_perc(stroke)          %>% mutate(Variable = "Stroke"),
+  cat_perc(smoking_status)  %>% mutate(Variable = "Estatus de fumador")
+) %>% select(Variable, Categoría, Frecuencia, `%`)
+
+apa_flextable(cat_all)
+
+#Correlaciones (Pearson)
+cor_mat <- df %>%
+  select(age, avg_glucose_level, bmi) %>%
+  cor(use = "pairwise.complete.obs", method = "pearson") %>%
+  round(2) %>% as.data.frame() %>% rownames_to_column("Variable") %>%
+  mutate(Variable = recode(Variable,
+    age="Edad", avg_glucose_level="Glucosa media", bmi="IMC")) %>%
+  rename(`Edad`=age, `Glucosa media`=avg_glucose_level, `IMC`=bmi)
+
+apa_flextable(cor_mat)
+
+#Contrastes de hipótesis
+cat_vars <- c("gender","ever_married","work_type","residence_type","smoking_status")
+
+chi_rows <- purrr::map_df(cat_vars, function(v){
+  tabla <- table(df[[v]], df$stroke)
+  if (all(dim(tabla) == c(2,2))) {
+    test <- stats::fisher.test(tabla)
+    tibble(Variable = v, Prueba = "Fisher", Estadístico = NA_real_, gl = NA_integer_, p = test$p.value)
+  } else {
+    exp_min <- suppressWarnings(min(stats::chisq.test(tabla)$expected))
+    if (exp_min < 5) {
+      test <- stats::chisq.test(tabla, simulate.p.value = TRUE, B = 10000)
+      tibble(Variable = v, Prueba = "Chi-cuadrado (MC)", Estadístico = unname(test$statistic),
+             gl = NA_integer_, p = test$p.value)
+    } else {
+      test <- stats::chisq.test(tabla)
+      tibble(Variable = v, Prueba = "Chi-cuadrado", Estadístico = unname(test$statistic),
+             gl = unname(test$parameter), p = test$p.value)
+    }
+  }
+})
+
+t_rows <- purrr::map_df(c("age","avg_glucose_level","bmi"), function(v){
+  test <- stats::t.test(df[[v]] ~ df$stroke)
+  tibble(Variable = v, Prueba = "t de Student",
+         Estadístico = unname(test$statistic),
+         gl = unname(test$parameter),
+         p = test$p.value)
+})
+
+tests_all <- bind_rows(chi_rows, t_rows) %>%
+  mutate(Variable = recode(Variable,
+    age="Edad", avg_glucose_level="Glucosa media", bmi="IMC",
+    gender="Género", ever_married="Estado civil",
+    work_type="Tipo de trabajo", residence_type="Tipo de residencia",
+    smoking_status="Estatus de fumador")) %>%
+  mutate(
+    Estadístico = ifelse(is.na(Estadístico), NA, round(Estadístico, 2)),
+    gl          = ifelse(is.na(gl), NA, round(gl, 0)),
+    `p valor`   = fmt_p(p)
+  ) %>% select(Variable, Prueba, Estadístico, gl, `p valor`)
+
+apa_flextable(tests_all)
+
+#FIGURAS
+#Histograma edad
+ggplot(df, aes(age)) + geom_histogram(bins = 30) + labs(x="Edad", y="Frecuencia")
+
+#Histograma glucosa
+ggplot(df, aes(avg_glucose_level)) + geom_histogram(bins = 30) + labs(x="Glucosa media", y="Frecuencia")
+
+#Histograma IMC
+ggplot(df, aes(bmi)) + geom_histogram(bins = 30) + labs(x="IMC", y="Frecuencia")
+
+#Barras categóricas
+ggplot(df, aes(gender)) + geom_bar() + labs(x="Género", y="Frecuencia")
+ggplot(df, aes(smoking_status)) + geom_bar() + labs(x="Estatus de fumador", y="Frecuencia") +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+ggplot(df, aes(stroke)) + geom_bar() + labs(x="Stroke", y="Frecuencia")
+
+#BLOQUE 8-VALIDACION Y EVALUACION DEL MODELO
+
+#Matrices de confusión
+cm_glm <- tribble(
+  ~Prediction, ~Truth, ~n,
+  "no", "no", 710,
+  "no", "si",   6,
+  "si", "no", 266,
+  "si", "si",  40
+)
+cm_rf <- tribble(
+  ~Prediction, ~Truth, ~n,
+  "no", "no", 911,
+  "no", "si",  39,
+  "si", "no",  65,
+  "si", "si",   7
+)
+
+plot_conf_mat <- function(df_cm, title, file, width = 5, height = 4){
+  df_cm <- df_cm %>%
+    mutate(Prediction = factor(Prediction, levels = c("no","si")),
+           Truth = factor(Truth, levels = c("no","si")))
+  p <- ggplot(df_cm, aes(x = Truth, y = Prediction, fill = n)) +
+    geom_tile() +
+    geom_text(aes(label = n), size = 5) +
+    scale_fill_gradient(low = "white", high = "black") +
+    labs(x = "Verdadero", y = "Predicho", title = title, fill = "Conteo") +
+    theme_minimal(base_size = 12) +
+    theme(plot.title = element_text(hjust = 0.5), panel.grid = element_blank())
+  ggsave(file, p, width = width, height = height, dpi = 300)
+  p
+}
+
+# Figuras "Matriz de confusión — Regresión logística penalizada"
+p_glm <- plot_conf_mat(cm_glm, "Matriz de confusión — Regresión logística penalizada", "figs/models/cm_glm.png")
+p_glm
+# Figuras "Matriz de confusión — Random Forest"
+p_rf  <- plot_conf_mat(cm_rf, "Matriz de confusión — Random Forest", "figs/models/cm_rf.png")
+p_rf
+
+
+#BLOQUE 9-OPTIMIZACION DEL MODELO
+
+library(tidymodels)
+library(themis)
+tidymodels_prefer()
+set.seed(123)
+
+#Métodos de balanceo a comparar
+balance_methods <- list(
+  "Sin balanceo" = NULL,
+  "SMOTE" = step_smote(stroke),
+  "ADASYN" = step_adasyn(stroke)
+)
+
+results_balance <- list()
+for (method_name in names(balance_methods)) {
+  rec_tmp <- recipe(stroke ~ ., data = train_df) %>%
+    step_impute_mean(all_numeric_predictors()) %>%
+    step_impute_mode(all_nominal_predictors()) %>%
+    step_zv(all_predictors()) %>%
+    step_dummy(all_nominal_predictors()) %>%
+    step_normalize(all_numeric_predictors())
+  if (!is.null(balance_methods[[method_name]])) {
+    rec_tmp <- rec_tmp %>% balance_methods[[method_name]]
+  }
+  mod_tmp <- logistic_reg(penalty = 0.01, mixture = 0) %>%
+    set_engine("glmnet") %>% set_mode("classification")
+  wf_tmp <- workflow() %>% add_recipe(rec_tmp) %>% add_model(mod_tmp)
+  fit_tmp <- fit(wf_tmp, data = train)
+  preds <- predict(fit_tmp, test, type = "prob") %>%
+    bind_cols(predict(fit_tmp, test, type = "class"),
+              truth = test$stroke)
+  auc_val  <- roc_auc(preds, truth = truth, .pred_si)$.estimate
+  sens_val <- sens(preds, truth = truth, estimate = .pred_class, event_level = "second")$.estimate
+  spec_val <- spec(preds, truth = truth, estimate = .pred_class)$.estimate
+  results_balance[[method_name]] <- tibble(
+    Metodo = method_name,
+    AUC = auc_val,
+    Sensibilidad = sens_val,
+    Especificidad = spec_val
+  )
+}
+df_balance <- bind_rows(results_balance)
+df_balance
+
+#Tuning de hiperparámetros
+glm_tune <- logistic_reg(penalty = tune(), mixture = 0) %>%
+  set_engine("glmnet") %>% set_mode("classification")
+
+rec_glm <- recipe(stroke ~ ., data = train_df) %>%
+  step_impute_mean(all_numeric_predictors()) %>%
+  step_impute_mode(all_nominal_predictors()) %>%
+  step_zv(all_predictors()) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_normalize(all_numeric_predictors()) %>%
+  step_adasyn(stroke)
+
+wf_glm <- workflow() %>% add_recipe(rec_glm) %>% add_model(glm_tune)
+
+penalty_grid <- tibble(penalty = 10^seq(-4, 0, length.out = 10))
+
+res_glm_tune <- tune_grid(
+  wf_glm,
+  resamples = vfold_cv(train, v = 5),
+  grid = penalty_grid,
+  metrics = metric_set(roc_auc, accuracy, sens, spec, f_meas)
+)
+autoplot(res_glm_tune)
+best_glm <- select_best(res_glm_tune, "roc_auc")
+
+#Ajuste de umbral
+final_glm <- finalize_workflow(wf_glm, best_glm) %>% fit(data = train)
+pred_probs <- predict(final_glm, test, type = "prob")$.pred_si
+truth_vals <- test$stroke
+
+calc_f1 <- function(threshold) {
+  preds_class <- factor(ifelse(pred_probs >= threshold, "si","no"), levels = c("no","si"))
+  yardstick::f_meas_vec(truth_vals, preds_class, event_level = "second")
+}
+
+thresholds <- seq(0.1, 0.9, by = 0.01)
+f1_scores <- map_dbl(thresholds, calc_f1)
+df_threshold <- tibble(umbral = thresholds, F1 = f1_scores)
+best_threshold <- df_threshold %>% filter(F1 == max(F1))
+
+ggplot(df_threshold, aes(x = umbral, y = F1)) +
+  geom_line() +
+  geom_vline(xintercept = best_threshold$umbral, color = "red", linetype = "dashed") +
+  labs(title = "Ajuste de umbral de decisión (F1)",
+       x = "Umbral", y = "F1")
